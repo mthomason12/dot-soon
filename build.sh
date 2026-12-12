@@ -8,7 +8,7 @@
 set -e
 cd "$(dirname "$0")"
 
-GIF="${1:-$HOME/Downloads/soon.gif}"
+GIF="${1:-assets/soon.gif}"
 # The GIF is 498x498; the Next's Layer 2 is 256x192 (4:3). Keep the full
 # width and the band of rows that holds all the text, then scale.
 CROP="498x374+0+100"

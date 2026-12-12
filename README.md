@@ -21,7 +21,7 @@ Copy `build/SOON` to the `/dot` folder of the SD card.
 ```
 
 Needs ImageMagick (`magick`), Node.js and z88dk (`z88dk-z80asm`). The GIF
-defaults to `~/Downloads/soon.gif`.
+defaults to `assets/soon.gif`, the animation in this repository.
 
 1. ImageMagick crops the 498×498 GIF to the 4:3 band that holds the text and
    scales it to 256×192.
