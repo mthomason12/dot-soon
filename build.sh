@@ -17,13 +17,13 @@ mkdir -p build
 magick "$GIF" -coalesce -crop "$CROP" +repage -resize '256x192!' -depth 8 rgb:build/frames.rgb
 DELAYS=$(magick identify -format "%T," "$GIF")
 node tools/convert.js build/frames.rgb "${DELAYS%,}" build --preview
-# the licences that .soon -license prints, appended after the frames
+# the licences that .soon -license prints, appended after the stream
 node tools/licenses.js build/licenses.txt licenses/gitinit2gameshit-LICENSE \
     licenses/playvid-CREDITS.md licenses/playvid-LICENSE-NEXT.md
 
 ( cd build && z88dk-z80asm -mz80n -b -m -I. -o=soon.bin ../src/soon.asm )
 test "$(wc -c < build/soon.bin)" -eq 8192
 
-cat build/soon.bin build/soon_frames.bin build/licenses.txt > build/SOON
+cat build/soon.bin build/soon_stream.bin build/licenses.txt > build/SOON
 rm -f build/frames.rgb src/soon.o
 echo "built build/SOON ($(wc -c < build/SOON) bytes)"

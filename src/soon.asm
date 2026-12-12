@@ -11,8 +11,8 @@
 ;; FILE LAYOUT
 ;;
 ;;   0      - 8191   this code, padded to 8K (NextZXOS loads it at $2000)
-;;   8192   - ...    FRAMES frames of 256x192 Layer 2 pixels, 49152 bytes
-;;                   (96 sectors) each, starting at file sector 16
+;;   8192   - ...    the frames as a delta stream of STREAM_SECTORS sectors,
+;;                   from file sector 16 (format: tools/convert.js)
 ;;   LICENCE_OFFSET  the licences (ASCII, CR line ends, 0 at the end), which
 ;;                   .soon -license prints
 ;;
@@ -20,21 +20,28 @@
 ;;
 ;;   NextZXOS leaves a dot command's own file open while it runs. The frames
 ;;   are never read through F_READ: the dot command reads the file's map of
-;;   card addresses once (DISK_FILEMAP) and then streams the frames straight
-;;   from the SD card's data port into Layer 2 with INI (DISK_STRMSTART /
-;;   DISK_STRMEND), one stream per piece of the file on the card. A frame
-;;   takes about 30 ms to read at 28 MHz; the GIF shows one every 50 ms.
+;;   card addresses once (DISK_FILEMAP) and then streams them straight from
+;;   the SD card's data port (DISK_STRMSTART / DISK_STRMEND), one stream per
+;;   piece of the file on the card.
 ;;
-;;   Layer 2 is double buffered: a frame is streamed into the hidden buffer
-;;   and NextReg $12 flips to it in the border, when the frame is due.
+;;   Layer 2 is double buffered. The hidden buffer holds the frame before
+;;   last; the stream's ops for a frame change only the bytes that differ:
+;;   skips, fills, and copies that go from the card into Layer 2 with INI.
+;;   Where it makes the frame smaller, the frame first has the zxnDMA copy
+;;   the frame on show into the hidden buffer and is coded against that.
+;;   The encoder keeps every frame within 37 ms at 28 MHz (the GIF shows one
+;;   every 50 ms, which is 40 or 60 ms in turn at 50 Hz). NextReg $12 flips
+;;   to the new frame in the border, when it is due.
 ;;   Interrupts stay off while it plays; vertical blanks are counted by
-;;   polling the raster line (NextReg $1E/$1F) after every sector.
+;;   polling the raster line (NextReg $1E/$1F) after every sector and
+;;   every 8K the DMA copies.
 ;;
 ;; MEMORY WHILE PLAYING
 ;;
 ;;   $2000-$3FFF  this code and its variables (DivMMC RAM)
 ;;   $6000-$7FFF  MMU3: window onto the Layer 2 page being written
 ;;   $8000-$9FFF  MMU4: a work page: saved palette, file map, stack
+;;   $A000-$BFFF  MMU5: window onto the Layer 2 page the DMA copies into
 ;;
 ;;   All pages come from NextZXOS (IDE_BANK) and go back before the exit.
 ;;   Every NextReg changed, the second Layer 2 palette and the border are
@@ -59,16 +66,17 @@ defc IDE_BANK       = $01bd
 defc PORT_NR_SEL    = $243b
 defc PORT_NR_DAT    = $253b
 defc PORT_SD_DATA   = $eb
+defc PORT_DMA       = $6b               ; zxnDMA
 
 defc BORDCR         = $5c48
 
-defc FRAME_SECTORS  = 96                ; 49152 / 512
-defc DATA_SECTOR    = 16                ; the frames start 8K into the file
-defc NEED_SECTORS   = DATA_SECTOR + FRAMES * FRAME_SECTORS
-defc LICENCE_OFFSET = 8192 + FRAMES * 49152
+defc DATA_SECTOR    = 16                ; the stream starts 8K into the file
+defc NEED_SECTORS   = DATA_SECTOR + STREAM_SECTORS
+defc LICENCE_OFFSET = 8192 + STREAM_SECTORS * 512
 defc LICENCE_CHUNK  = 256
 
 defc L2WIN          = $6000             ; MMU3
+defc COPYWIN        = $a000             ; MMU5
 defc WORK           = $8000             ; MMU4
 defc PAL_SAVE       = WORK              ; 512 bytes: Layer 2 palette 2
 defc PROBE          = WORK + $200       ; 1-byte read buffer
@@ -152,6 +160,9 @@ alloc_next:
         ld      a,$54
         call    nr_read
         ld      (old_mmu4),a
+        ld      a,$55
+        call    nr_read
+        ld      (old_mmu5),a
         ld      a,(work_page)
         nextreg $54,a
         ld      sp,STACK_TOP
@@ -159,7 +170,12 @@ alloc_next:
         ld      (mmu_on),a
 
         call    load_map
-        call    find_data_start
+        ld      hl,DATA_SECTOR          ; where the stream starts
+        ld      de,start_pos
+        call    find_sector
+        ld      hl,DATA_SECTOR + LOOP_SECTOR
+        ld      de,loop_pos             ; and where its loop starts
+        call    find_sector
         call    wait_no_key             ; the ENTER that ran us may still be down
 
         call    save_display
@@ -184,11 +200,14 @@ set_vblank:
         ld      (frame),a
         ld      a,(buf_a)
         ld      (back_page),a
-        call    restart_stream
+        ld      hl,STREAM_SECTORS
+        ld      (sectors_left),hl
+        ld      hl,start_pos
+        call    set_pos
+        call    sector_begin
 
 frame_loop:
-        ld      a,(back_page)
-        call    stream_frame
+        call    decode_frame
 
 pace:
         call    key_pressed
@@ -238,11 +257,10 @@ flip_done:
         xor     b
         ld      (back_page),a
 
-        ld      a,(frame)
+        ld      a,(frame)               ; (the stream loops by itself)
         inc     a
         cp      FRAMES
         jr      c,next_frame
-        call    restart_stream          ; loop back to the first frame
         xor     a
 next_frame:
         ld      (frame),a
@@ -285,7 +303,8 @@ finish:
         nextreg $53,a
         ld      a,(old_mmu4)
         nextreg $54,a
-        ld      sp,(saved_sp)           ; the caller's stack is back now
+        ld      a,(old_mmu5)
+        nextreg $55,a
 finish_mmu:
         ld      sp,(saved_sp)
         call    free_pages
@@ -472,7 +491,7 @@ wait_no_key:
         ret
 
         ;; Counts vertical blanks without interrupts: called often enough
-        ;; (every sector, ~0.3 ms) never to miss the border, which lasts at
+        ;; (every sector, at most ~0.6 ms) never to miss the border, which lasts at
         ;; least 4 ms. On the step from the picture into the bottom border,
         ;; the time left for the frame on show goes down by one vblank.
         ;; The low byte of the line is read first, so a line counter that
@@ -669,13 +688,13 @@ lm_summed:
         jp      c,err_short
         ret
 
-        ;; Finds the card address of file sector DATA_SECTOR, where the
-        ;; first frame starts, and keeps it as the place the loop restarts.
-find_data_start:
+        ;; Finds file sector HL on the card and stores the place at DE:
+        ;; map entry (2), card address (4), sectors left in the entry (2).
+find_sector:
+        push    de
         ld      ix,MAP
-        ld      hl,DATA_SECTOR          ; HL = sectors still to skip
-fds_loop:
-        push    hl
+fs_loop:
+        push    hl                      ; HL = sectors still to skip
         ld      de,(map_end)
         push    ix
         pop     hl
@@ -687,57 +706,82 @@ fds_loop:
         ld      d,(ix+5)                ; DE = sectors in this entry
         or      a
         sbc     hl,de
-        jr      c,fds_found             ; the start is in this entry
-        ld      de,6                    ; HL = what is left to skip
+        jr      c,fs_found              ; the sector is in this entry
+        ld      de,6
         add     ix,de
-        jr      fds_loop
-fds_found:
+        jr      fs_loop
+fs_found:
         add     hl,de                   ; HL = skip again
         ex      de,hl                   ; DE = skip, HL = entry sectors
         or      a
         sbc     hl,de
-        ld      (start_left),hl
-        ld      (start_ptr),ix
-        ;; start_addr = entry address + skip (block addressing)
-        ;;                            or skip * 512 (byte addressing)
+        ld      (fs_left),hl
+        ;; address = entry address + skip (block addressing)
+        ;;                         or skip * 512 (byte addressing)
+        ld      hl,0                    ; HL:BC = what to add
         ld      b,d
         ld      c,e
         ld      a,(card_flags)
         and     2
-        jr      nz,fds_add
-        ld      a,e                     ; skip <= 16 here: skip * 512 < 64K
+        jr      nz,fs_add
+        ld      a,e                     ; skip << 9
         add     a,a
         ld      b,a
         ld      c,0
-fds_add:
-        ld      l,(ix+0)
-        ld      h,(ix+1)
-        add     hl,bc
-        ld      (start_addr),hl
-        ld      l,(ix+2)
-        ld      h,(ix+3)
-        ld      bc,0
-        adc     hl,bc
-        ld      (start_addr+2),hl
+        ld      a,d
+        rl      e                       ; bit 7 of the skip -> carry
+        rla
+        ld      l,a
+        rl      h
+fs_add:
+        ld      a,(ix+0)
+        add     a,c
+        ld      c,a
+        ld      a,(ix+1)
+        adc     a,b
+        ld      b,a
+        ld      a,(ix+2)
+        adc     a,l
+        ld      e,a
+        ld      a,(ix+3)
+        adc     a,h
+        ld      d,a                     ; DE:BC = the card address
+        pop     hl                      ; the place
+        ld      a,ixl
+        ld      (hl),a
+        inc     hl
+        ld      a,ixh
+        ld      (hl),a
+        inc     hl
+        ld      (hl),c
+        inc     hl
+        ld      (hl),b
+        inc     hl
+        ld      (hl),e
+        inc     hl
+        ld      (hl),d
+        inc     hl
+        ld      de,(fs_left)
+        ld      (hl),e
+        inc     hl
+        ld      (hl),d
         ret
 
 ;; ---------------------------------------------------------------------------
 ;; streaming (after sp_file_map_read and PLAYVID)
 ;; ---------------------------------------------------------------------------
 
-        ;; Starts the stream again at the first frame
-restart_stream:
+        ;; Moves the stream to the place at HL (start_pos or loop_pos); the
+        ;; next sector_begin starts a stream there
+set_pos:
+        push    hl
         ld      a,(stream_open)
         or      a
         call    nz,stream_end
-        ld      hl,(start_ptr)
-        ld      (map_cur),hl
-        ld      hl,(start_addr)
-        ld      (cur_addr),hl
-        ld      hl,(start_addr+2)
-        ld      (cur_addr+2),hl
-        ld      hl,(start_left)
-        ld      (frag_left),hl
+        pop     hl
+        ld      de,map_cur
+        ld      bc,8
+        ldir
         ret
 
         ;; DISK_STRMSTART at cur_addr. A dot command passes the card address
@@ -787,72 +831,195 @@ next_entry:
         ld      (frag_left),de
         ret
 
-        ;; A = first 8K page of a Layer 2 buffer: streams one frame into it
-stream_frame:
-        ld      b,6
-sf_page:
-        push    bc
-        nextreg $53,a
-        push    af
-        ld      hl,L2WIN
-        ld      b,16                    ; 8K = 16 sectors
-sf_sector:
-        push    bc
-        call    read_sector
-        pop     bc
-        djnz    sf_sector
-        pop     af
-        inc     a
-        pop     bc
-        djnz    sf_page
-        ret
-
-        ;; Reads the next sector of the stream to HL; HL += 512.
-        ;; After every 512 bytes the card sends a 2-byte CRC (dropped), then
-        ;; $FF until the token $FE that starts the next block. The port gives
-        ;; a byte every 16 T-states: INI, never faster.
-read_sector:
+        ;; Gets the next sector going: waits for its token, or first starts a
+        ;; stream (at the start, at the end of a piece of the file, or after
+        ;; set_pos). Keeps HL; sets C and IXH for the op loop.
+sector_begin:
+        push    hl
         ld      a,(stream_open)
         or      a
-        jr      z,rs_start
-        ld      a,(frag_left)
-        ld      b,a
-        ld      a,(frag_left+1)
-        or      b
-        jr      nz,rs_token
-        push    hl                      ; end of this piece: on to the next
-        call    stream_end
+        jr      z,sb_start
+        ld      hl,(frag_left)
+        ld      a,h
+        or      l
+        jr      nz,sb_token
+        call    stream_end              ; the end of this piece of the file
         call    next_entry
-        pop     hl
-rs_start:
-        push    hl
-        call    stream_start
-        pop     hl
-        jr      rs_data
-rs_token:
-        ld      c,PORT_SD_DATA
-rs_token_wait:
+sb_start:
+        call    stream_start            ; waits for the first token itself
+        jr      sb_done
+sb_token:
+        ld      c,PORT_SD_DATA          ; the card sends $FF until the token
+sb_wait:
         in      a,(c)
         cp      $ff
-        jr      z,rs_token_wait
+        jr      z,sb_wait
         cp      $fe
         jp      nz,err_stream
-rs_data:
+sb_done:
+        pop     hl
         ld      c,PORT_SD_DATA
-        ld      d,8
-rs_block:
-        REPT    64
-        ini
-        ENDR
-        dec     d
-        jp      nz,rs_block
+        ld      ixh,op_table / 256
+        ret
+
+;; ---------------------------------------------------------------------------
+;; drawing a frame
+;; ---------------------------------------------------------------------------
+
+        ;; The zxnDMA copies the buffer on show into the hidden one, 8K at a
+        ;; time (about 1.2 ms each, while the CPU waits), polling the raster
+        ;; between pages. The page on show is at MMU3, the hidden one at MMU5.
+copy_shown:
+        ld      a,(buf_a)
+        ld      b,a
+        ld      a,(buf_b)
+        xor     b
+        ld      b,a
+        ld      a,(back_page)
+        ld      e,a                     ; E = hidden page
+        xor     b
+        ld      d,a                     ; D = page on show
+        ld      b,6
+cs_page:
+        push    bc
+        push    de
+        ld      a,d
+        nextreg $53,a
+        ld      a,e
+        nextreg $55,a
+        ld      hl,dma_copy
+        ld      bc,(dma_copy_end - dma_copy) * 256 + PORT_DMA
+        otir
+cs_wait:
+        ld      a,$bf                   ; read the status byte
+        out     (c),a
+        in      a,(c)
+        and     $20                     ; clear at the end of the block
+        jr      nz,cs_wait
+        call    poll_vblank
+        pop     de
+        pop     bc
+        inc     d
+        inc     e
+        djnz    cs_page
+        ret
+
+dma_copy:
+        defb    $83                     ; disable
+        defb    $7d                     ; WR0: A start and length follow, A -> B
+        defw    L2WIN                   ; A: MMU3
+        defw    8192
+        defb    $54, $02                ; WR1: A memory, counts up; cycle length 2
+        defb    $50, $02                ; WR2: B memory, counts up; cycle length 2
+        defb    $ad                     ; WR4: continuous, B start follows
+        defw    COPYWIN                 ; B: MMU5
+        defb    $82                     ; WR5: stop at the end of the block
+        defb    $cf                     ; load
+        defb    $87                     ; enable
+dma_copy_end:
+
+        ;; Plays one frame's ops (format: tools/convert.js) from the stream
+        ;; into the hidden buffer.
+        ;; In the op loop: C = the card's data port, HL = where the next byte
+        ;; goes (MMU3), IXH = op_table's page, E = a fill's value. The port
+        ;; must not be read again within 16 T-states of the last read.
+decode_frame:
+        ld      a,(back_page)
+        ld      (dec_page),a
+        nextreg $53,a
+        ld      hl,L2WIN
+        ld      c,PORT_SD_DATA
+        ld      ixh,op_table / 256
+op_next:
+        in      a,(c)
+        add     a,a
+        jr      nc,op_small             ; $00-$7F
+        jp      m,op_fill               ; $C0-$FD
+        ld      ixl,a                   ; $80-$BD: copy, into the INIs
+        jp      (ix)
+op_fill:
+        in      e,(c)                   ; the value
+        ld      ixl,a                   ; into the stores
+        jp      (ix)
+op_small:
+        jr      z,op_sector             ; $00
+        cp      $7d * 2
+        jr      nc,op_special
+        rrca                            ; $01-$7C: skip that many bytes
+        add     hl,a
+        jp      op_next
+op_special:
+        jr      z,op_dma                ; $7D
+        cp      $7e * 2
+        ret     z                       ; $7E: the end of the frame
+        ld      a,(dec_page)            ; $7F: on to the next 8K page
+        inc     a
+        ld      (dec_page),a
+        nextreg $53,a
+        ld      hl,L2WIN
+        jp      op_next
+
+op_dma:                                 ; $7D, first in a frame: copy the
+        push    hl                      ; frame on show into this buffer
+        call    copy_shown
+        ld      a,(dec_page)
+        nextreg $53,a
+        pop     hl
+        ld      c,PORT_SD_DATA
+        ld      ixh,op_table / 256
+        jp      op_next
+
+op_sector:                              ; $00: the end of the sector
+        in      e,(c)
+        nop
+        in      d,(c)                   ; DE = padding to drop
+os_pad:
+        ld      a,d
+        or      e
+        jr      z,os_crc
+        in      a,(c)
+        dec     de
+        jr      os_pad
+os_crc:
         in      a,(c)                   ; CRC
         nop
         in      a,(c)
-        ld      de,(frag_left)
-        dec     de
-        ld      (frag_left),de
-        jp      poll_vblank
+        push    hl
+        ld      hl,(frag_left)
+        dec     hl
+        ld      (frag_left),hl
+        ld      hl,(sectors_left)
+        dec     hl
+        ld      (sectors_left),hl
+        ld      a,h
+        or      l
+        jr      nz,os_poll
+        ld      hl,STREAM_SECTORS - LOOP_SECTOR
+        ld      (sectors_left),hl       ; the end of the stream: back to the
+        ld      hl,loop_pos             ; start of the loop
+        call    set_pos
+os_poll:
+        call    poll_vblank
+        pop     hl
+        call    sector_begin
+        jp      op_next
+
+        ;; Copy and fill ops jump into this table at (op x 2) AND $FF, which
+        ;; leaves exactly the right number of INIs or stores before the jump
+        ;; back: copy $BE - op bytes, or fill $FE - op bytes.
+        ALIGN   256
+op_table:
+        REPT    62
+        ini                             ; 16 T-states: the port's own pace
+        ENDR
+        jp      op_next                 ; at $7C
+        defb    0
+        REPT    62
+        ld      (hl),e
+        inc     hl
+        ENDR
+        jp      op_next                 ; at $FC
+        defb    0
 
 ;; ---------------------------------------------------------------------------
 ;; display state (after PLAYVID's state.c)
@@ -1059,6 +1226,7 @@ ints_on:        defb    0
 old_speed:      defb    0
 old_mmu3:       defb    0
 old_mmu4:       defb    0
+old_mmu5:       defb    0
 mmu_on:         defb    0
 display_on:     defb    0
 l2_on:          defb    0
@@ -1077,12 +1245,16 @@ handle:         defb    0
 card_flags:     defb    0
 map_end:        defw    0
 map_room:       defw    0
+        ;; places in the stream: map entry, card address, sectors left in
+        ;; the entry; the current place is kept in the same order
+fs_left:        defw    0
+start_pos:      defs    8
+loop_pos:       defs    8
 map_cur:        defw    0
-start_ptr:      defw    0
-start_addr:     defs    4
-start_left:     defw    0
 cur_addr:       defs    4
 frag_left:      defw    0
+sectors_left:   defw    0               ; until the end of the stream
+dec_page:       defb    0               ; Layer 2 page being drawn into
 stream_open:    defb    0
 
 licence_buf:    defs    LICENCE_CHUNK
